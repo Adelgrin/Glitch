@@ -2,6 +2,7 @@ import {
   BaseKeyProvider,
   ConnectionState,
   ConnectionQuality,
+  RemoteAudioTrack,
   Room as LkRoom,
   RoomEvent,
   Track,
@@ -434,6 +435,75 @@ function effectiveVolume(userId: string, kind: "user" | "stream", deafened: bool
   return v.streamMuted?.[userId] ? 0 : (v.streamVolumes[userId] ?? 100) / 100;
 }
 
+/*
+ * Volume acima de 100%: o elemento <audio> só aceita 0–1 (valores maiores lançam
+ * IndexSizeError). Com a mistura Web Audio do LiveKit desligada, quem estiver
+ * acima de 100% passa por um GainNode próprio — o <audio> fica mudo (mas tocando,
+ * senão o Chromium não entrega o áudio do WebRTC ao grafo). Quem está em ≤100%
+ * continua indo direto pelo <audio>, sem Web Audio.
+ */
+let boostCtx: AudioContext | null = null;
+const boosts = new Map<RemoteAudioTrack, { source: MediaStreamAudioSourceNode; gain: GainNode }>();
+
+function boostContext() {
+  if (!boostCtx || boostCtx.state === "closed") {
+    boostCtx = new AudioContext({ latencyHint: "interactive" });
+    void applyBoostSink();
+  }
+  if (boostCtx.state !== "running") void boostCtx.resume().catch(() => {});
+  return boostCtx;
+}
+
+async function applyBoostSink(deviceId?: string) {
+  const ctx = boostCtx as (AudioContext & { setSinkId?: (id: string) => Promise<void> }) | null;
+  if (!ctx?.setSinkId) return;
+  const id = deviceId ?? useSettings.getState().voice.outputDeviceId;
+  try {
+    await ctx.setSinkId(id && id !== "default" ? id : "");
+  } catch (e) {
+    console.warn("Falha ao trocar a saída do áudio amplificado", e);
+  }
+}
+
+function unboost(track: RemoteAudioTrack) {
+  const b = boosts.get(track);
+  if (!b) return;
+  b.source.disconnect();
+  b.gain.disconnect();
+  boosts.delete(track);
+  for (const el of track.attachedElements) el.muted = false;
+}
+
+function stopAllBoosts() {
+  for (const t of [...boosts.keys()]) unboost(t);
+  void boostCtx?.close().catch(() => {});
+  boostCtx = null;
+}
+
+function setTrackVolume(track: RemoteAudioTrack, vol: number) {
+  if (lk?.options.webAudioMix) {
+    track.setVolume(vol); // já passa por um GainNode do LiveKit
+    return;
+  }
+  if (vol <= 1) {
+    unboost(track);
+    track.setVolume(vol);
+    return;
+  }
+  track.setVolume(1);
+  let b = boosts.get(track);
+  if (!b) {
+    const ctx = boostContext();
+    const source = ctx.createMediaStreamSource(new MediaStream([track.mediaStreamTrack]));
+    const gain = ctx.createGain();
+    source.connect(gain).connect(ctx.destination);
+    b = { source, gain };
+    boosts.set(track, b);
+  }
+  for (const el of track.attachedElements) el.muted = true;
+  b.gain.gain.setTargetAtTime(vol, b.gain.context.currentTime, 0.05);
+}
+
 function applyVolumes() {
   if (nativeActive) {
     const { participants, deafened } = useVoice.getState();
@@ -449,8 +519,13 @@ function applyVolumes() {
   const { deafened } = useVoice.getState();
   for (const p of lk.remoteParticipants.values()) {
     const uid = resolveUserId(p.identity);
-    p.setVolume(effectiveVolume(uid, "user", deafened), Track.Source.Microphone);
-    p.setVolume(effectiveVolume(uid, "stream", deafened), Track.Source.ScreenShareAudio);
+    for (const [source, kind] of [
+      [Track.Source.Microphone, "user"],
+      [Track.Source.ScreenShareAudio, "stream"],
+    ] as const) {
+      const track = p.getTrackPublication(source)?.track;
+      if (track instanceof RemoteAudioTrack) setTrackVolume(track, effectiveVolume(uid, kind, deafened));
+    }
   }
 }
 
@@ -805,6 +880,7 @@ function wireRoom(r: LkRoom) {
       refresh();
     })
     .on(RoomEvent.TrackUnsubscribed, (track: RemoteTrack) => {
+      if (track instanceof RemoteAudioTrack) unboost(track);
       track.detach().forEach((el) => el.remove());
       refresh();
     })
@@ -876,6 +952,7 @@ export async function leaveVoice(silent = false) {
     quality: {},
   });
   prevStats = null;
+  stopAllBoosts();
   if (audioHost) audioHost.innerHTML = "";
   if (!silent) sounds.leave();
   try {
@@ -1066,6 +1143,7 @@ export async function switchDevice(kind: MediaDeviceKind, deviceId: string) {
   if (!lk) return;
   try {
     await lk.switchActiveDevice(kind, deviceId);
+    if (kind === "audiooutput") void applyBoostSink(deviceId);
   } catch (e) {
     console.warn("Falha ao trocar dispositivo", e);
   }
